@@ -1051,8 +1051,20 @@ function setupWatcherListeners(
       for (const environment of Object.values(server.environments)) {
         environment.moduleGraph.onFileDelete(file)
       }
+    } else {
+      for (const environment of Object.values(server.environments)) {
+        environment.moduleGraph._onFileCreate(file)
+      }
     }
     await onHMRUpdate(isUnlink ? 'delete' : 'create', file)
+    if (isUnlink) {
+      // HMR has handled the deletion. Modules that nothing imports anymore
+      // can leave the graph, the others leave once their importers drop them.
+      for (const environment of Object.values(server.environments)) {
+        const mods = environment.moduleGraph.getModulesByFile(file)
+        if (mods) environment.moduleGraph._removeDeletedModules([...mods])
+      }
+    }
   }
 
   const onFileChange = async (file: string) => {

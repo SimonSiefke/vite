@@ -112,6 +112,29 @@ export class EnvironmentModuleGraph {
   /** @internal */
   _hasResolveFailedErrorModules: Set<EnvironmentModuleNode> = new Set()
 
+  /**
+   * Deleted files whose modules are still in the graph because a module still
+   * imports them. HMR needs them until the importers no longer do.
+   * @internal
+   */
+  _deletedFiles: Set<string> = new Set()
+
+  /**
+   * HMR timestamps of modules removed after their file was deleted. A page
+   * that loaded the old module keeps it, so if the file is created again, it
+   * must be imported with a new `?t=` query, like a pruned module.
+   * @internal
+   */
+  _removedModuleTimestamps: Map<string, number> = new Map()
+
+  /**
+   * Modules created for a url that could not be resolved, for example because
+   * its file did not exist yet. They are dropped when a matching file is
+   * created, so the url is resolved again.
+   * @internal
+   */
+  _unresolvedModules: Set<EnvironmentModuleNode> = new Set()
+
   constructor(
     environment: string,
     resolveId: (url: string) => Promise<PartialResolvedId | null>,
@@ -155,11 +178,84 @@ export class EnvironmentModuleGraph {
   onFileDelete(file: string): void {
     const mods = this.getModulesByFile(file)
     if (mods) {
+      this._deletedFiles.add(file)
       mods.forEach((mod) => {
         mod.importedModules.forEach((importedMod) => {
           importedMod.importers.delete(mod)
         })
       })
+    }
+  }
+
+  /**
+   * @internal
+   */
+  _onFileCreate(file: string): void {
+    this._deletedFiles.delete(file)
+    // a module requested before its file existed has the url as its id
+    const unresolved = new Set<EnvironmentModuleNode>()
+    for (const mod of this._unresolvedModules) {
+      const path = cleanUrl(mod.url)
+      if (
+        path === `${FS_PREFIX}${file}` ||
+        (path.length > 1 && file.endsWith(path))
+      ) {
+        unresolved.add(mod)
+      }
+    }
+    this._removeModules(unresolved)
+  }
+
+  /**
+   * Removes the modules of deleted files that no module imports anymore.
+   * Called once HMR has handled the deletion and when importers drop them.
+   * @internal
+   */
+  _removeDeletedModules(mods: Iterable<EnvironmentModuleNode>): void {
+    const removed = new Set<EnvironmentModuleNode>()
+    for (const mod of mods) {
+      if (mod.file && this._deletedFiles.has(mod.file) && !mod.importers.size) {
+        removed.add(mod)
+        if (mod.id && mod.lastHMRTimestamp > 0) {
+          this._removedModuleTimestamps.set(mod.id, mod.lastHMRTimestamp)
+        }
+      }
+    }
+    this._removeModules(removed)
+  }
+
+  /**
+   * @internal
+   */
+  _removeModules(removed: Set<EnvironmentModuleNode>): void {
+    if (!removed.size) return
+
+    for (const mod of removed) {
+      const file = mod.file!
+      const fileMappedModules = this.fileToModulesMap.get(file)
+      fileMappedModules?.delete(mod)
+      if (!fileMappedModules?.size) {
+        this.fileToModulesMap.delete(file)
+        this._deletedFiles.delete(file)
+      }
+      if (mod.id && this.idToModuleMap.get(mod.id) === mod) {
+        this.idToModuleMap.delete(mod.id)
+      }
+      this.updateModuleTransformResult(mod, null)
+      this._hasResolveFailedErrorModules.delete(mod)
+      this._unresolvedModules.delete(mod)
+      mod.importedModules.forEach((importedMod) => {
+        importedMod.importers.delete(mod)
+      })
+    }
+    // a module can be registered under several urls
+    for (const [url, mod] of this.urlToModuleMap) {
+      if (removed.has(mod)) this.urlToModuleMap.delete(url)
+    }
+    for (const [url, mod] of this._unresolvedUrlToModuleMap) {
+      if (removed.has(mod as EnvironmentModuleNode)) {
+        this._unresolvedUrlToModuleMap.delete(url)
+      }
     }
   }
 
@@ -355,7 +451,13 @@ export class EnvironmentModuleGraph {
       return mod
     }
     const modPromise = (async () => {
-      const [url, resolvedId, meta] = await this._resolveUrl(rawUrl, resolved)
+      resolved ??= (await this._resolveId(rawUrl)) ?? undefined
+      // without a resolved id, the url is used as the id
+      const unresolved = !resolved?.id
+      const [url, resolvedId, meta] = await this._resolveUrl(
+        rawUrl,
+        unresolved ? { id: rawUrl } : resolved,
+      )
       mod = this.idToModuleMap.get(resolvedId)
       if (!mod) {
         mod = new EnvironmentModuleNode(
@@ -364,6 +466,11 @@ export class EnvironmentModuleGraph {
           setIsSelfAccepting,
         )
         if (meta) mod.meta = meta
+        const removedTimestamp = this._removedModuleTimestamps.get(resolvedId)
+        if (removedTimestamp !== undefined) {
+          mod.lastHMRTimestamp = removedTimestamp
+          this._removedModuleTimestamps.delete(resolvedId)
+        }
         this.urlToModuleMap.set(url, mod)
         mod.id = resolvedId
         this.idToModuleMap.set(resolvedId, mod)
@@ -374,6 +481,7 @@ export class EnvironmentModuleGraph {
           this.fileToModulesMap.set(file, fileMappedModules)
         }
         fileMappedModules.add(mod)
+        if (unresolved) this._unresolvedModules.add(mod)
       }
       // multiple urls can map to the same module and id, make sure we register
       // the url to the existing module in that case
