@@ -624,6 +624,7 @@ export async function _createServer(
   let pluginContainer = createPluginContainer(environments)
 
   const closeHttpServer = createServerCloseFn(httpServer)
+  let closeProxy: (() => void) | undefined
 
   const devHtmlTransformFn = createDevHtmlTransformFn(config)
 
@@ -633,6 +634,7 @@ export async function _createServer(
     if (!middlewareMode) {
       teardownSIGTERMListener(closeServerAndExit)
     }
+    closeProxy?.()
 
     await Promise.allSettled([
       watcher.close(),
@@ -946,7 +948,7 @@ export async function _createServer(
     // these handlers read the server through reflexServer since a restart swaps in a different server object after they're set up
     setupWatcherListeners(reflexServer, publicFiles)
 
-    await applyMiddlewares(server, reflexServer, publicFiles)
+    closeProxy = await applyMiddlewares(server, reflexServer, publicFiles)
 
     if (!middlewareMode && httpServer) {
       // overwrite listen to init optimizer before server start
@@ -1087,7 +1089,7 @@ async function applyMiddlewares(
   server: ViteDevServer,
   reflexServer: ViteDevServer,
   publicFiles: Set<string> | undefined,
-): Promise<void> {
+): Promise<(() => void) | undefined> {
   const { config, middlewares, httpServer } = server
   const { root, publicDir, server: serverConfig } = config
   const { middlewareMode } = serverConfig
@@ -1132,11 +1134,18 @@ async function applyMiddlewares(
   }
 
   // proxy
+  let closeProxy: (() => void) | undefined
   const { proxy } = serverConfig
   if (proxy) {
     const middlewareServer =
       (isObject(middlewareMode) ? middlewareMode.server : null) || httpServer
-    middlewares.use(proxyMiddleware(middlewareServer, proxy, config))
+    const { middleware, close } = proxyMiddleware(
+      middlewareServer,
+      proxy,
+      config,
+    )
+    middlewares.use(middleware)
+    closeProxy = close
   }
 
   // base
@@ -1205,6 +1214,8 @@ async function applyMiddlewares(
 
   // error handler
   middlewares.use(errorMiddleware(server, !!middlewareMode))
+
+  return closeProxy
 }
 
 async function startServer(

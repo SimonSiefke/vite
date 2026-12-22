@@ -1,4 +1,5 @@
 import type * as http from 'node:http'
+import type { Duplex } from 'node:stream'
 import * as httpProxy from 'http-proxy-3'
 import colors from 'picocolors'
 import type { Connect } from '#dep-types/connect'
@@ -92,7 +93,7 @@ export function proxyMiddleware(
   httpServer: HttpServer | null,
   options: NonNullable<CommonServerOptions['proxy']>,
   config: ResolvedConfig,
-): Connect.NextHandleFunction {
+): { middleware: Connect.NextHandleFunction; close: () => void } {
   // lazy require only when proxy is used
   const proxies: Record<string, ProxyContextEntry> = {}
 
@@ -158,8 +159,13 @@ export function proxyMiddleware(
     }
   })
 
+  let close = () => {}
   if (httpServer) {
-    httpServer.on('upgrade', async (req, socket, head) => {
+    const onUpgrade = async (
+      req: http.IncomingMessage,
+      socket: Duplex,
+      head: Buffer,
+    ) => {
       const url = req.url!
       for (const context in proxies) {
         const { proxy, options: opts, match } = proxies[context]
@@ -179,7 +185,7 @@ export function proxyMiddleware(
                 }
                 if (bypassResult === false) {
                   debug?.(`bypass: ${req.url} -> 404`)
-                  socket.end('HTTP/1.1 404 Not Found\r\n\r\n', '')
+                  socket.end('HTTP/1.1 404 Not Found\r\n\r\n')
                   return
                 }
               } catch (err) {
@@ -203,11 +209,18 @@ export function proxyMiddleware(
           }
         }
       }
-    })
+    }
+    httpServer.on('upgrade', onUpgrade)
+    // The HTTP server can outlive the Vite server in middleware mode
+    close = () => httpServer.off('upgrade', onUpgrade)
   }
 
   // Keep the named function. The name is visible in debug logs via `DEBUG=connect:dispatcher ...`
-  return async function viteProxyMiddleware(req, res, next) {
+  async function viteProxyMiddleware(
+    req: Connect.IncomingMessage,
+    res: http.ServerResponse,
+    next: Connect.NextFunction,
+  ) {
     const url = req.url!
     for (const context in proxies) {
       const { proxy, options: opts, match } = proxies[context]
@@ -246,4 +259,6 @@ export function proxyMiddleware(
     }
     next()
   }
+
+  return { middleware: viteProxyMiddleware, close }
 }
