@@ -253,7 +253,7 @@ export async function preview(
     // proxy
     const { proxy } = config.preview
     if (proxy) {
-      app.use(proxyMiddleware(httpServer, proxy, config))
+      app.use(proxyMiddleware(httpServer, proxy, config).middleware)
     }
 
     app.use(
