@@ -975,7 +975,7 @@ function isNodeWithinCircularImports(
 
 export function handlePrunedModules(
   mods: Set<EnvironmentModuleNode>,
-  { hot }: DevEnvironment,
+  { hot, moduleGraph }: DevEnvironment,
 ): void {
   // update the disposed modules' hmr timestamp
   // since if it's re-imported, it should re-apply side effects
@@ -990,6 +990,8 @@ export function handlePrunedModules(
     type: 'prune',
     paths: [...mods].map((m) => m.url),
   })
+  // pruned modules of deleted files are not needed anymore
+  moduleGraph._removeDeletedModules(mods)
 }
 
 const enum LexerState {

@@ -105,4 +105,105 @@ describe('moduleGraph', () => {
       )
     })
   })
+
+  describe('deleted files', () => {
+    const createGraph = () =>
+      new EnvironmentModuleGraph('client', async (url) => ({ id: url }))
+
+    it('removes the modules of a deleted file that nothing imports', async () => {
+      const moduleGraph = createGraph()
+      for (let i = 0; i < 20; i++) {
+        const mod = await moduleGraph.ensureEntryFromUrl(`/gen-${i}.js`)
+        moduleGraph.updateModuleTransformResult(mod, {
+          code: '',
+          map: null,
+          etag: `etag-${i}`,
+        })
+        moduleGraph.onFileDelete(`/gen-${i}.js`)
+        moduleGraph._removeDeletedModules(
+          moduleGraph.getModulesByFile(`/gen-${i}.js`)!,
+        )
+      }
+      expect(moduleGraph.idToModuleMap.size).toBe(0)
+      expect(moduleGraph.urlToModuleMap.size).toBe(0)
+      expect(moduleGraph.fileToModulesMap.size).toBe(0)
+      expect(moduleGraph.etagToModuleMap.size).toBe(0)
+      expect(moduleGraph._unresolvedUrlToModuleMap.size).toBe(0)
+      expect(moduleGraph._deletedFiles.size).toBe(0)
+    })
+
+    it('keeps the modules of a deleted file while a module imports them', async () => {
+      const moduleGraph = createGraph()
+      const importer = await moduleGraph.ensureEntryFromUrl('/main.js')
+      await moduleGraph.updateModuleInfo(
+        importer,
+        new Set(['/dep.js']),
+        null,
+        new Set(),
+        null,
+        false,
+      )
+      const dep = (await moduleGraph.getModuleByUrl('/dep.js'))!
+
+      moduleGraph.onFileDelete('/dep.js')
+      moduleGraph._removeDeletedModules(
+        moduleGraph.getModulesByFile('/dep.js')!,
+      )
+      expect(moduleGraph.getModuleById('/dep.js')).toBe(dep)
+
+      // the importer drops the import, as importAnalysis then prunes it
+      const pruned = await moduleGraph.updateModuleInfo(
+        importer,
+        new Set(),
+        null,
+        new Set(),
+        null,
+        false,
+      )
+      expect(pruned).toStrictEqual(new Set([dep]))
+      moduleGraph._removeDeletedModules(pruned!)
+      expect(moduleGraph.getModuleById('/dep.js')).toBeUndefined()
+      expect(moduleGraph.getModulesByFile('/dep.js')).toBeUndefined()
+      expect(moduleGraph.urlToModuleMap.has('/dep.js')).toBe(false)
+    })
+
+    it('keeps the modules of a file that was created again', async () => {
+      const moduleGraph = createGraph()
+      const mod = await moduleGraph.ensureEntryFromUrl('/dep.js')
+      moduleGraph.onFileDelete('/dep.js')
+      moduleGraph._onFileCreate('/dep.js')
+      moduleGraph._removeDeletedModules([mod])
+      expect(moduleGraph.getModuleById('/dep.js')).toBe(mod)
+    })
+
+    it('imports a re-created file with the HMR timestamp of its removed module', async () => {
+      const moduleGraph = createGraph()
+      const mod = await moduleGraph.ensureEntryFromUrl('/dep.js')
+      mod.lastHMRTimestamp = 1234
+      moduleGraph.onFileDelete('/dep.js')
+      moduleGraph._removeDeletedModules([mod])
+      expect(moduleGraph.getModuleById('/dep.js')).toBeUndefined()
+
+      const recreated = await moduleGraph.ensureEntryFromUrl('/dep.js')
+      expect(recreated).not.toBe(mod)
+      expect(recreated.lastHMRTimestamp).toBe(1234)
+      expect(moduleGraph._removedModuleTimestamps.size).toBe(0)
+    })
+
+    it('resolves a url again once its file is created', async () => {
+      let exists = false
+      const moduleGraph = new EnvironmentModuleGraph('ssr', async (url) =>
+        exists ? { id: `/root${url}` } : null,
+      )
+      const missing = await moduleGraph.ensureEntryFromUrl('/src/later.js')
+      expect(missing.id).toBe('/src/later.js')
+
+      exists = true
+      moduleGraph._onFileCreate('/root/src/later.js')
+      const mod = await moduleGraph.ensureEntryFromUrl('/src/later.js')
+      expect(mod.id).toBe('/root/src/later.js')
+      expect(moduleGraph.getModuleById('/src/later.js')).toBeUndefined()
+      expect(moduleGraph._unresolvedModules.size).toBe(0)
+    })
+  })
 })
